@@ -182,7 +182,7 @@ def decode(b):
             return b.decode(e).lstrip("\ufeff")
         except (UnicodeDecodeError, LookupError):
             pass
-    return b.decode("utf-8", "replace")
+    return min((b.decode(e, "replace") for e in ("utf-8", "cp949")), key=lambda t: t.count("\ufffd"))
 
 
 def clean(s):
@@ -260,12 +260,14 @@ class Links(HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.open, self.out, self.mute = [], [], 0
+        self.open, self.out, self.mute, self.last = [], [], 0, None
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag in ("script", "style"):
             self.mute += 1
+        if self.last:
+            self.last["after"].append("")
         for o in self.open:
             o["parts"].append("")
             o["depth"] += (tag == o["tag"])
@@ -273,7 +275,8 @@ class Links(HTMLParser):
                 o["alt"].append(a["alt"])
         go = " ".join(v for v in (a.get("href"), a.get("onclick")) if v)
         if go and tag not in self.VOID and tag not in ("body", "form"):
-            self.open.append({"tag": tag, "depth": 1, "go": go, "href": a.get("href") or "", "parts": [a.get("title") or "", ""], "alt": []})
+            self.open.append({"tag": tag, "depth": 1, "go": go, "href": a.get("href") or "", "parts": [a.get("title") or "", ""], "alt": [], "after": [""]})
+            self.last = None
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
@@ -285,11 +288,14 @@ class Links(HTMLParser):
                 if not o["depth"]:
                     self.open.remove(o)
                     self.out.append(o)
+                    self.last = o
 
     def handle_data(self, d):
         if not self.mute:
             for o in self.open:
                 o["parts"][-1] += d
+            if self.last and not self.open:
+                self.last["after"][-1] += d
 
 
 def page_links(b, base):
@@ -307,7 +313,7 @@ def page_links(b, base):
                 continue
             u = VIEW[home] % no.group(1)
         n += 1
-        parts = [clean(t) for t in o["parts"] + o["alt"]]
+        parts = [clean(t) for t in o["parts"] + o["alt"] + o["after"][:12]]
         t = next((t for t in parts if 10 <= len(t) <= 120 and re.search(r"[가-힣]", t) and not re.fullmatch(r"[\d\s.:\-년월일()가-힣]{0,20}\d{4}[\d\s.:\-년월일()가-힣]{0,20}", t)), "")
         d = re.search(r"/article/(20\d\d)(\d\d)(\d\d)", u)
         d = ".".join(d.groups()) if d else next((v for v in (day(t) for t in parts if len(t) < 40 and re.search(r"20\d\d\D+\d", t)) if v), "")
@@ -369,12 +375,13 @@ def parse_case(t):
     m = re.search(r"([^\n\[\]][^\n]{6,400}?)\s*\[\s*대법원\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s*(?:선고|자)[^\]]*\]", t)
     if not m:
         return None
-    no = CASE_NO.search(t, m.end())
+    no = [x for x in CASE_NO.finditer(t, m.end()) if not re.match(r"[_(.]|\s*\S*\.(hwp|pdf)", t[x.end():x.end() + 30])]
+    no = no[0] if no else CASE_NO.search(t, m.end())
     if not no:
         return None
     title = re.sub(r"^제목\s*:?\s*", "", m.group(1)).strip()
     return {"h": title, "n": no.group(), "d": "%s.%02d.%02d" % (m.group(2), int(m.group(3)), int(m.group(4))),
-            "x": t[no.end():no.end() + 60].split("\n")[0]}
+            "x": re.sub(r"^\S*비실명\S*", "", t[no.end():no.end() + 60].split("\n")[0]).strip()}
 
 
 def court(url, pool, st):
@@ -387,22 +394,39 @@ def court(url, pool, st):
     q = dict(urllib.parse.parse_qsl(p.query)) or {"gubun": "4", "type": "5"}
     old = (datetime.now(KST) - timedelta(days=KEEP["case"])).strftime("%Y.%m.%d")
     known = {r["s"] for r in pool} | set(st["skip"])
-    n = {"new": 0, "bad": 0, "try": 0, "row": 0}
+    n = {"new": 0, "bad": 0, "try": 0, "row": 0, "why": {}}
+    tried = set()
 
     def full():
-        return n["row"] >= 3 or n["try"] >= BATCH or time.time() - START > LIMIT
+        return n["row"] >= 5 or n["try"] >= BATCH or time.time() - START > LIMIT
 
     def read(seq, path):
         n["try"] += 1
+        tried.add(seq)
         u = f"{p.scheme}://{p.netloc}{path}?seqnum={seq}&gubun={q.get('gubun', '4')}"
-        try:
-            t = text_of(get(u)[0])
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
-            _dead.clear()
+        t, err = "", ""
+        for v in (u, f"{p.scheme}://{p.netloc}/portal/news/NewsViewAction.work?seqnum={seq}&gubun=4&type=5"):
+            try:
+                t = text_of(get(v)[0])
+                if parse_case(t):
+                    u = v
+                    break
+            except urllib.error.HTTPError as e:
+                err = f"응답 코드 {e.code}"
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                err = why(e)
+                _dead.clear()
+            except Exception as e:
+                err = type(e).__name__
+        if not t:
             n["bad"] += 1
-            n["row"] += 1
-            if [seq, path] not in st["retry"]:
-                st["retry"].append([seq, path])
+            n["row"] += not err.startswith("응답 코드")
+            n["why"][err] = n["why"].get(err, 0) + 1
+            old_try = next((x for x in st["retry"] if x[0] == seq), None)
+            if old_try:
+                old_try[2:] = [(old_try[2] if len(old_try) > 2 else 1) + 1]
+            else:
+                st["retry"].append([seq, path, 1])
             return ""
         n["row"] = 0
         st["retry"][:] = [x for x in st["retry"] if x[0] != seq]
@@ -410,7 +434,9 @@ def court(url, pool, st):
         r = parse_case(t)
         if not r:
             st["skip"].append(seq)
-            n["bad"] += "중요판결]" in t.replace(" ", "")
+            if "중요판결]" in t.replace(" ", ""):
+                n["bad"] += 1
+                n["why"]["형식 다름"] = n["why"].get("형식 다름", 0) + 1
             return ""
         pool.append({"s": seq, "u": u, **r})
         n["new"] += 1
@@ -427,7 +453,7 @@ def court(url, pool, st):
             if not seq or full():
                 continue
             seq = seq.group(1)
-            if seq in known:
+            if seq in tried or seq in known:
                 days += [r["d"] for r in pool if r["s"] == seq]
                 continue
             if re.search(r"요지$|요약본|공보", clean(label)):
@@ -437,9 +463,6 @@ def court(url, pool, st):
             days.append(read(seq, urllib.parse.urlsplit(urllib.parse.urljoin(real, h)).path))
         return bool(links), fresh, max([d for d in days if d], default="")
 
-    for seq, path in list(st["retry"])[:20]:
-        if not full():
-            read(seq, path)
     i, first = 1, True
     while not full():
         some, fresh, _ = page(i)
@@ -461,6 +484,13 @@ def court(url, pool, st):
             if not full():
                 i += 1
         st["page"] = i
+    for x in list(st["retry"])[:20]:           # 지난번에 못 읽은 글. 6번 실패하면 그만둔다
+        if x[0] not in tried and not full():
+            read(x[0], x[1])
+    for x in list(st["retry"]):
+        if len(x) > 2 and x[2] >= 6:
+            st["retry"].remove(x)
+            st["skip"].append(x[0])
     st["skip"] = sorted(set(st["skip"]), key=int)[-1500:]
     st["retry"] = st["retry"][-100:]
     return n
@@ -494,7 +524,7 @@ def run():
         j = {}
     old = j.get("items", [])
     year = (now - timedelta(days=KEEP["case"])).strftime("%Y.%m.%d")
-    pool = [r for r in j.get("pool", []) if set(r) == POOL and r["d"] >= year]
+    pool = [r for r in j.get("pool", []) if set(r) == POOL and r["d"] >= year and "비실명" not in r["x"]]
     st = {"skip": [], "retry": [], "page": 1, **j.get("court", {})}
     items, seen, seen_no = [], set(), set()
 
@@ -545,7 +575,8 @@ def run():
                 finally:                   # 중간에 끊겨도 읽은 만큼은 살린다
                     pool[:] = [r for r in pool if not (banned(c, r["h"], r["x"]) or banned_url(c, r["u"]) or PII.search(r["h"] + r["x"]))]
                     hit = sum(add("case", r, s["m"]) for r in pool)
-                log(f"출처 {i}/{n}: 판결 {v['new']}건 새로 읽음, {v['bad']}건 읽지 못함, {hit}건 추가"
+                log(f"출처 {i}/{n}: 판결 {v['new']}건 새로 읽음, {v['bad']}건 읽지 못함"
+                    + (" (" + ", ".join(f"{k} {c}" for k, c in v["why"].items()) + ")" if v["why"] else "") + f", {hit}건 추가"
                     + (", 지난 판결은 다음 실행에서 이어서 읽음" if st["page"] else ""))
                 return True
             rows = news(s["u"])
