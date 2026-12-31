@@ -6,6 +6,7 @@
 import csv, email.utils, html, io, json, os, re, socket, ssl, sys, time
 import urllib.error, urllib.parse, urllib.request, urllib.robotparser
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -90,7 +91,8 @@ def classify(c, text):
 
 
 # ---------- 내려받기 ----------
-_robots, _last, _dead = {}, {}, {}
+_robots, _last, _dead, _slow = {}, {}, {}, set()
+TIMEOUT = float(os.environ.get("TIMEOUT", "30"))
 # 인증서는 그대로 검증하되, 오래된 보안 방식만 쓰는 국내 사이트와도 연결되게 한다
 _tls = ssl.create_default_context()
 _tls.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
@@ -124,11 +126,15 @@ def _open(url):
     q = urllib.request.Request(urllib.parse.quote(url, safe=":/?&=%#+,;@~!$'()*[]"),
                                headers={"User-Agent": UA, "Accept": "*/*", "Accept-Language": "ko"})
     try:
-        with urllib.request.urlopen(q, timeout=15, context=_tls) as r:
+        with urllib.request.urlopen(q, timeout=TIMEOUT, context=_tls) as r:
             return r.read(5_000_000), r.geturl()
     except urllib.error.HTTPError:
         raise
-    except urllib.error.URLError as e:
+    except (urllib.error.URLError, TimeoutError) as e:
+        late = isinstance(getattr(e, "reason", e), TimeoutError)
+        if late and (p.scheme, host) not in _slow:     # 응답이 늦은 곳은 한 번 더 기회를 준다
+            _slow.add((p.scheme, host))
+            raise TimeoutError from None
         _dead[p.scheme, host] = e
         raise
     finally:
@@ -138,11 +144,13 @@ def _open(url):
 def get(url):
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError
-    if not allowed(url):
-        raise PermissionError
     for n in range(2):
         try:
-            return _open(url)
+            if not allowed(url):
+                raise PermissionError
+            b = _open(url)
+            _slow.discard(urllib.parse.urlsplit(url)[:2])
+            return b
         except urllib.error.HTTPError as e:
             if e.code < 500 or n:
                 raise
@@ -235,22 +243,81 @@ def parse_feed(b, base):
     return out
 
 
+# 글 주소가 스크립트로만 연결된 매체: 글 번호를 넣어 만드는 공개 주소 형식
+VIEW = {"worklaw.co.kr": "https://www.worklaw.co.kr/main2022/view/view.asp?bi_pidx=%s",
+        "hrinsight.co.kr": "https://m.hrinsight.co.kr/view/view.asp?bi_pidx=%s&in_cate=120",
+        "elabor.co.kr": "https://m.elabor.co.kr/main2024/report/view.asp?inx=1&vc_cate=sec1&pType=view&b_idx=%s"}
+ARTICLE = re.compile(r"/article/\w*\d{6}|articleView|/view/\d+|[?&]\w*(?:idx|idxno|no|seq)=\d{3}", re.I)
+
+
+def site(host):
+    return ".".join(host.split(":")[0].split(".")[-3:] if re.search(r"\.(co|or|go|ne|re)\.kr$", host) else host.split(".")[-2:])
+
+
+class Links(HTMLParser):
+    """누를 수 있는 요소마다 (주소나 스크립트, 안의 글 조각들)을 모은다."""
+    VOID = {"img", "br", "input", "meta", "link", "hr", "source", "wbr", "area", "col", "base", "embed"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.open, self.out, self.mute = [], [], 0
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ("script", "style"):
+            self.mute += 1
+        for o in self.open:
+            o["parts"].append("")
+            o["depth"] += (tag == o["tag"])
+            if a.get("alt"):
+                o["alt"].append(a["alt"])
+        go = " ".join(v for v in (a.get("href"), a.get("onclick")) if v)
+        if go and tag not in self.VOID and tag not in ("body", "form"):
+            self.open.append({"tag": tag, "depth": 1, "go": go, "href": a.get("href") or "", "parts": [a.get("title") or "", ""], "alt": []})
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.mute = max(0, self.mute - 1)
+        for o in list(self.open):
+            o["parts"].append("")
+            if tag == o["tag"]:
+                o["depth"] -= 1
+                if not o["depth"]:
+                    self.open.remove(o)
+                    self.out.append(o)
+
+    def handle_data(self, d):
+        if not self.mute:
+            for o in self.open:
+                o["parts"][-1] += d
+
+
 def page_links(b, base):
-    """RSS가 없는 매체: 목록 화면의 기사 링크에서 제목을 읽는다."""
-    out, seen, host = [], set(), urllib.parse.urlsplit(base).netloc
-    for h, body in re.findall(r"(?is)<a\b[^>]*?href\s*=\s*[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", decode(b)):
-        u = urllib.parse.urljoin(base, html.unescape(h).strip())
+    """RSS가 없는 매체: 목록 화면의 기사 링크에서 제목을 읽는다. (기사들, 링크 수, 기사 형식 수)"""
+    x = Links()
+    x.feed(decode(b))
+    x.close()
+    home, out, n = site(urllib.parse.urlsplit(base).netloc), {}, 0
+    for o in x.out + x.open:
+        u = urllib.parse.urljoin(base, o["href"].strip()) if o["href"] else ""
         q = urllib.parse.urlsplit(u)
-        if q.netloc != host or u in seen or not re.search(r"/article/\w*\d{6}|articleView|/view/\d+|[?&]\w*(?:idx|idxno|no|seq)=\d{3}", u, re.I):
-            continue
-        t = re.search(r"(?is)<(h\d|strong)\b[^>]*>(.*?)</\1>", body)
-        t = clean(t.group(2) if t else body)
-        if not 10 <= len(t) <= 120:
-            continue
-        seen.add(u)
+        if not (q.scheme in ("http", "https") and site(q.netloc) == home and ARTICLE.search(u)):
+            no = re.search(r"\(\s*[\"']?(\d{4,7})\b", o["go"]) or re.search(r"idx=(\d{4,7})", o["go"])
+            if not no or home not in VIEW:
+                continue
+            u = VIEW[home] % no.group(1)
+        n += 1
+        parts = [clean(t) for t in o["parts"] + o["alt"]]
+        t = next((t for t in parts if 10 <= len(t) <= 120 and re.search(r"[가-힣]", t) and not re.fullmatch(r"[\d\s.:\-년월일()가-힣]{0,20}\d{4}[\d\s.:\-년월일()가-힣]{0,20}", t)), "")
         d = re.search(r"/article/(20\d\d)(\d\d)(\d\d)", u)
-        out.append({"h": t, "u": u, "d": ".".join(d.groups()) if d else ""})
-    return out
+        d = ".".join(d.groups()) if d else next((v for v in (day(t) for t in parts if len(t) < 40 and re.search(r"20\d\d\D+\d", t)) if v), "")
+        if t and (u not in out or (d and not out[u]["d"])):
+            out[u] = {"h": t, "u": u, "d": d}
+    return list(out.values()), len(x.out), n
+
+
+class NoList(LookupError):
+    pass
 
 
 def news(url):
@@ -284,10 +351,10 @@ def news(url):
             continue
         if r:
             return r
-    r = page_links(b0, real)
+    r, links, n = page_links(b0, real)
     if r:
         return r
-    raise err or LookupError
+    raise err or NoList(f"링크 {links}개 중 기사 형식 {n}개")
 
 
 # ---------- 판례 ----------
@@ -320,10 +387,10 @@ def court(url, pool, st):
     q = dict(urllib.parse.parse_qsl(p.query)) or {"gubun": "4", "type": "5"}
     old = (datetime.now(KST) - timedelta(days=KEEP["case"])).strftime("%Y.%m.%d")
     known = {r["s"] for r in pool} | set(st["skip"])
-    n = {"new": 0, "bad": 0, "try": 0}
+    n = {"new": 0, "bad": 0, "try": 0, "row": 0}
 
     def full():
-        return n["try"] >= BATCH or time.time() - START > LIMIT
+        return n["row"] >= 3 or n["try"] >= BATCH or time.time() - START > LIMIT
 
     def read(seq, path):
         n["try"] += 1
@@ -333,9 +400,11 @@ def court(url, pool, st):
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             _dead.clear()
             n["bad"] += 1
+            n["row"] += 1
             if [seq, path] not in st["retry"]:
                 st["retry"].append([seq, path])
             return ""
+        n["row"] = 0
         st["retry"][:] = [x for x in st["retry"] if x[0] != seq]
         known.add(seq)
         r = parse_case(t)
@@ -459,14 +528,16 @@ def run():
             add(r["k"], r, r["m"], (r["a"], r["t"]) if r["k"] == "case" else None)
     kept = len(items)
 
-    ok, n = 0, len(c["src"])
-    # 판결은 오래 걸리므로 뉴스를 모두 읽은 뒤 마지막에 읽는다
-    for i, s in sorted(enumerate(c["src"], 1), key=lambda v: v[1]["type"] == "판례"):
+    n = len(c["src"])
+
+    def visit(i, s):
+        """출처 하나를 읽는다. 성공 True, 실패 False, 응답이 없으면 None(나중에 한 번 더)."""
         if not s["u"]:
-            log(f"출처 {i}/{n}: 주소 없음, 건너뜀"); continue
-        host = urllib.parse.urlsplit(s["u"]).netloc
-        if "law.go.kr" in host:
-            log(f"출처 {i}/{n}: 법령정보 API로 처리"); continue
+            log(f"출처 {i}/{n}: 주소 없음, 건너뜀")
+            return False
+        if "law.go.kr" in urllib.parse.urlsplit(s["u"]).netloc:
+            log(f"출처 {i}/{n}: 법령정보 API로 처리")
+            return False
         try:
             if s["type"] == "판례":
                 try:
@@ -474,22 +545,34 @@ def run():
                 finally:                   # 중간에 끊겨도 읽은 만큼은 살린다
                     pool[:] = [r for r in pool if not (banned(c, r["h"], r["x"]) or banned_url(c, r["u"]) or PII.search(r["h"] + r["x"]))]
                     hit = sum(add("case", r, s["m"]) for r in pool)
-                ok += 1
                 log(f"출처 {i}/{n}: 판결 {v['new']}건 새로 읽음, {v['bad']}건 읽지 못함, {hit}건 추가"
                     + (", 지난 판결은 다음 실행에서 이어서 읽음" if st["page"] else ""))
-                continue
+                return True
             rows = news(s["u"])
             hit = sum(add("news", r, s["m"]) for r in rows)
-            ok += 1
             log(f"출처 {i}/{n}: {len(rows)}건 확인, {hit}건 추가")
+            return True
         except urllib.error.HTTPError as e:
             log(f"출처 {i}/{n}: 실패 (응답 코드 {e.code})")
         except PermissionError:
             log(f"출처 {i}/{n}: 해당 사이트가 자동 수집을 허용하지 않음")
-        except LookupError:
-            log(f"출처 {i}/{n}: 실패 (읽을 수 있는 목록을 찾지 못함)")
+        except LookupError as e:
+            log(f"출처 {i}/{n}: 실패 (목록을 찾지 못함{', ' + str(e) if isinstance(e, NoList) else ''})")
         except Exception as e:
             log(f"출처 {i}/{n}: 실패 ({why(e)})")
+            return None if why(e) == "응답 없음" else False
+        return False
+
+    # 판결은 오래 걸리므로 뉴스를 모두 읽은 뒤 마지막에 읽는다
+    order = sorted(enumerate(c["src"], 1), key=lambda v: v[1]["type"] == "판례")
+    done = [(i, s, visit(i, s)) for i, s in order]
+    ok = sum(v is True for *_, v in done)
+    late = [(i, s) for i, s, v in done if v is None]
+    if late:
+        log(f"응답이 없던 {len(late)}곳을 한 번 더 시도")
+        time.sleep(20 * WAIT)
+        _dead.clear(); _slow.clear(); _robots.clear()
+        ok += sum(visit(i, s) is True for i, s in late)
     oc = os.environ.get("LAW_OC", "").strip()
     if oc:
         try:
