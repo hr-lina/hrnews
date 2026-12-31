@@ -3,7 +3,7 @@
 설정은 저장소가 아니라 환경변수 HR_CONFIG(GitHub Secrets)에서만 읽는다.
 실행 기록은 누구나 볼 수 있으므로 설정 내용, 주소, 제목은 출력하지 않는다.
 """
-import csv, email.utils, html, io, json, os, re, sys, time
+import csv, email.utils, html, io, json, os, re, socket, ssl, sys, time
 import urllib.error, urllib.parse, urllib.request, urllib.robotparser
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -12,8 +12,12 @@ KST = timezone(timedelta(hours=9))
 UA = "Mozilla/5.0 (compatible; RSSReader/1.0)"
 OUT = "data.json"
 KEEP = {"news": 90, "case": 365}          # 보관 일수
+POOL = {"s", "d", "n", "h", "x", "u"}       # 판결 목록 보관용 항목(법원 공개 정보)
 FIELDS = {"k", "d", "c", "m", "n", "h", "u", "a", "t"}  # 공개 허용 항목
 WAIT = float(os.environ.get("WAIT", "1"))  # 같은 사이트 요청 간격(초)
+START = time.time()
+LIMIT = float(os.environ.get("LIMIT", "600"))  # 판결 읽기를 멈추는 시점(시작 후 초)
+BATCH = 80                                 # 한 번에 새로 읽는 판결 수
 PII = re.compile(r"\d{6}-?[1-4]\d{6}|01[016789][- .]?\d{3,4}[- .]?\d{4}|[\w.+-]+@[\w-]+\.[\w.]+")
 CASE_NO = re.compile(r"\d{4}[가-힣]{1,3}\d{2,7}")
 LABOR = re.compile(r"임금|퇴직|해고|징계|근로|노동|산재|산업재해|요양|유족|부당|휴업|파견|수당|정직|전보|지위확인")
@@ -86,7 +90,14 @@ def classify(c, text):
 
 
 # ---------- 내려받기 ----------
-_robots, _last = {}, {}
+_robots, _last, _dead = {}, {}, {}
+# 인증서는 그대로 검증하되, 오래된 보안 방식만 쓰는 국내 사이트와도 연결되게 한다
+_tls = ssl.create_default_context()
+_tls.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+try:
+    _tls.set_ciphers("DEFAULT:@SECLEVEL=1")
+except ssl.SSLError:
+    pass
 
 
 def allowed(url):
@@ -96,22 +107,30 @@ def allowed(url):
         rp = urllib.robotparser.RobotFileParser()
         try:
             rp.parse(decode(_open(base + "/robots.txt")[0]).splitlines())
-        except Exception:
+        except (urllib.error.HTTPError, ValueError):
             rp.allow_all = True
         _robots[base] = rp
     return _robots[base].can_fetch(UA, url)
 
 
 def _open(url):
-    host = urllib.parse.urlsplit(url).netloc
+    p = urllib.parse.urlsplit(url)
+    host = p.netloc
+    if (p.scheme, host) in _dead:          # 접속이 안 되는 곳은 다시 시도하지 않는다
+        raise _dead[p.scheme, host]
     gap = WAIT - (time.time() - _last.get(host, 0))
     if gap > 0:
         time.sleep(gap)
     q = urllib.request.Request(urllib.parse.quote(url, safe=":/?&=%#+,;@~!$'()*[]"),
                                headers={"User-Agent": UA, "Accept": "*/*", "Accept-Language": "ko"})
     try:
-        with urllib.request.urlopen(q, timeout=20) as r:
+        with urllib.request.urlopen(q, timeout=15, context=_tls) as r:
             return r.read(5_000_000), r.geturl()
+    except urllib.error.HTTPError:
+        raise
+    except urllib.error.URLError as e:
+        _dead[p.scheme, host] = e
+        raise
     finally:
         _last[host] = time.time()
 
@@ -127,10 +146,24 @@ def get(url):
         except urllib.error.HTTPError as e:
             if e.code < 500 or n:
                 raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+        except (TimeoutError, ConnectionError):
             if n:
                 raise
         time.sleep(3 * WAIT)
+
+
+def why(e):
+    """실패 이유를 주소 없이 짧게 설명한다."""
+    x = getattr(e, "reason", e)
+    if isinstance(x, ssl.SSLError):
+        return "보안 연결 실패"
+    if isinstance(x, socket.gaierror):
+        return "없는 주소"
+    if isinstance(x, (TimeoutError, socket.timeout)):
+        return "응답 없음"
+    if isinstance(x, ConnectionError):
+        return "접속 거부"
+    return type(x).__name__
 
 
 def decode(b):
@@ -202,17 +235,41 @@ def parse_feed(b, base):
     return out
 
 
+def page_links(b, base):
+    """RSS가 없는 매체: 목록 화면의 기사 링크에서 제목을 읽는다."""
+    out, seen, host = [], set(), urllib.parse.urlsplit(base).netloc
+    for h, body in re.findall(r"(?is)<a\b[^>]*?href\s*=\s*[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", decode(b)):
+        u = urllib.parse.urljoin(base, html.unescape(h).strip())
+        q = urllib.parse.urlsplit(u)
+        if q.netloc != host or u in seen or not re.search(r"/article/\w*\d{6}|articleView|/view/\d+|[?&]\w*(?:idx|idxno|no|seq)=\d{3}", u, re.I):
+            continue
+        t = re.search(r"(?is)<(h\d|strong)\b[^>]*>(.*?)</\1>", body)
+        t = clean(t.group(2) if t else body)
+        if not 10 <= len(t) <= 120:
+            continue
+        seen.add(u)
+        d = re.search(r"/article/(20\d\d)(\d\d)(\d\d)", u)
+        out.append({"h": t, "u": u, "d": ".".join(d.groups()) if d else ""})
+    return out
+
+
 def news(url):
-    """RSS 주소면 그대로 읽고, 홈페이지 주소면 RSS를 찾아 읽는다."""
+    """RSS 주소면 그대로 읽고, 홈페이지 주소면 RSS를, 없으면 기사 링크를 찾아 읽는다."""
     err = None
     try:
-        b, real = get(url)
+        try:
+            b, real = get(url)
+        except urllib.error.HTTPError:
+            raise
+        except urllib.error.URLError:      # http와 https 중 열리는 쪽으로 한 번 더
+            url = re.sub(r"^http(s?)", lambda m: "http" if m.group(1) else "https", url)
+            b, real = get(url)
         r = parse_feed(b, real)
         if r is not None:
             return r
-    except (urllib.error.URLError, PermissionError, TimeoutError, ConnectionError) as e:
+    except urllib.error.HTTPError as e:
         b, real, err = b"", url, e
-    tries = []
+    b0, tries = b, []
     for tag in re.findall(r"<link\b[^>]*>", decode(b), re.I):
         h = re.search(r"href\s*=\s*[\"']([^\"']+)", tag, re.I)
         if h and re.search(r"application/(rss|atom)\+xml", tag, re.I):
@@ -223,10 +280,13 @@ def news(url):
         try:
             b, r2 = get(t)
             r = parse_feed(b, r2)
-        except (urllib.error.URLError, PermissionError, TimeoutError, ConnectionError, ET.ParseError):
+        except (urllib.error.URLError, PermissionError, TimeoutError, ConnectionError, ValueError, ET.ParseError):
             continue
         if r:
             return r
+    r = page_links(b0, real)
+    if r:
+        return r
     raise err or LookupError
 
 
@@ -250,35 +310,91 @@ def parse_case(t):
             "x": t[no.end():no.end() + 60].split("\n")[0]}
 
 
-def court(url, known, first):
-    """법원 누리집 판결 목록에서 개별 판결 글만 읽는다(요지·공보 묶음 제외)."""
+def court(url, pool, st):
+    """법원 누리집 판결 목록을 읽어 pool에 더한다.
+
+    새 글을 먼저 읽고, 남는 여유로 지난번에 멈춘 쪽부터 1년 전까지 거슬러 올라간다.
+    st: skip(판결이 아닌 글), retry(못 읽은 글), page(거슬러 올라갈 쪽, 0이면 끝)
+    """
     p = urllib.parse.urlsplit(url)
     q = dict(urllib.parse.parse_qsl(p.query)) or {"gubun": "4", "type": "5"}
-    out, done, bad = [], set(known), 0
-    for page in range(1, (9 if first else 4)):
-        b, real = get(urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode({**q, "pageIndex": page}), "")))
+    old = (datetime.now(KST) - timedelta(days=KEEP["case"])).strftime("%Y.%m.%d")
+    known = {r["s"] for r in pool} | set(st["skip"])
+    n = {"new": 0, "bad": 0, "try": 0}
+
+    def full():
+        return n["try"] >= BATCH or time.time() - START > LIMIT
+
+    def read(seq, path):
+        n["try"] += 1
+        u = f"{p.scheme}://{p.netloc}{path}?seqnum={seq}&gubun={q.get('gubun', '4')}"
+        try:
+            t = text_of(get(u)[0])
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            _dead.clear()
+            n["bad"] += 1
+            if [seq, path] not in st["retry"]:
+                st["retry"].append([seq, path])
+            return ""
+        st["retry"][:] = [x for x in st["retry"] if x[0] != seq]
+        known.add(seq)
+        r = parse_case(t)
+        if not r:
+            st["skip"].append(seq)
+            n["bad"] += "중요판결]" in t.replace(" ", "")
+            return ""
+        pool.append({"s": seq, "u": u, **r})
+        n["new"] += 1
+        return r["d"]
+
+    def page(i):
+        """한 쪽을 읽는다. (글이 있었는지, 새 글이 있었는지, 가장 늦은 선고일)"""
+        b, real = get(urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode({**q, "pageIndex": i}), "")))
         links = re.findall(r"(?is)<a\b[^>]*href\s*=\s*[\"']([^\"']*NewsViewAction2?\.work[^\"']*)[\"'][^>]*>(.*?)</a>", decode(b))
-        if not links and page == 1:
-            raise LookupError
+        fresh, days = False, []
         for h, label in links:
-            seq = re.search(r"seqnum=(\d+)", html.unescape(h))
-            label = clean(label)
-            if not seq or seq.group(1) in done or re.search(r"요지$|요약본|공보", label):
+            h = html.unescape(h)
+            seq = re.search(r"seqnum=(\d+)", h)
+            if not seq or full():
                 continue
-            done.add(seq.group(1))
-            path = urllib.parse.urlsplit(urllib.parse.urljoin(real, html.unescape(h))).path
-            u = f"{p.scheme}://{p.netloc}{path}?seqnum={seq.group(1)}&gubun={q.get('gubun', '4')}"
-            try:
-                r = parse_case(text_of(get(u)[0]))
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
-                r = None
-            if r:
-                out.append({**r, "u": u})
-            else:
-                bad += 1
-    if bad and not out:
-        raise LookupError
-    return out
+            seq = seq.group(1)
+            if seq in known:
+                days += [r["d"] for r in pool if r["s"] == seq]
+                continue
+            if re.search(r"요지$|요약본|공보", clean(label)):
+                known.add(seq); st["skip"].append(seq)
+                continue
+            fresh = True
+            days.append(read(seq, urllib.parse.urlsplit(urllib.parse.urljoin(real, h)).path))
+        return bool(links), fresh, max([d for d in days if d], default="")
+
+    for seq, path in list(st["retry"])[:20]:
+        if not full():
+            read(seq, path)
+    i, first = 1, True
+    while not full():
+        some, fresh, _ = page(i)
+        if not some and first:
+            raise LookupError
+        first = False
+        if not some or not fresh or i >= st["page"] > 0:
+            break
+        i += 1
+        if i > 150:
+            break
+    if st["page"]:
+        i = max(st["page"], 1)
+        while not full():
+            some, _, d = page(i)
+            if not some or (d and d < old) or i > 150:
+                i = 0
+                break
+            if not full():
+                i += 1
+        st["page"] = i
+    st["skip"] = sorted(set(st["skip"]), key=int)[-1500:]
+    st["retry"] = st["retry"][-100:]
+    return n
 
 
 def law_api(oc, words):
@@ -304,9 +420,13 @@ def run():
     today = now.strftime("%Y.%m.%d")
     try:
         with open(OUT, encoding="utf-8") as f:
-            old = json.load(f).get("items", [])
+            j = json.load(f)
     except (OSError, ValueError):
-        old = []
+        j = {}
+    old = j.get("items", [])
+    year = (now - timedelta(days=KEEP["case"])).strftime("%Y.%m.%d")
+    pool = [r for r in j.get("pool", []) if set(r) == POOL and r["d"] >= year]
+    st = {"skip": [], "retry": [], "page": 1, **j.get("court", {})}
     items, seen, seen_no = [], set(), set()
 
     def add(k, r, m, tags=None):
@@ -338,20 +458,28 @@ def run():
         if set(r) <= FIELDS and r.get("k") in KEEP and {"d", "c", "m", "h", "u", "a", "t"} <= set(r):
             add(r["k"], r, r["m"], (r["a"], r["t"]) if r["k"] == "case" else None)
     kept = len(items)
-    cases = [r for r in items if r["k"] == "case"]
-    known = [s.group(1) for s in (re.search(r"seqnum=(\d+)", r["u"]) for r in cases) if s]
 
     ok, n = 0, len(c["src"])
-    for i, s in enumerate(c["src"], 1):
+    # 판결은 오래 걸리므로 뉴스를 모두 읽은 뒤 마지막에 읽는다
+    for i, s in sorted(enumerate(c["src"], 1), key=lambda v: v[1]["type"] == "판례"):
         if not s["u"]:
             log(f"출처 {i}/{n}: 주소 없음, 건너뜀"); continue
         host = urllib.parse.urlsplit(s["u"]).netloc
         if "law.go.kr" in host:
             log(f"출처 {i}/{n}: 법령정보 API로 처리"); continue
         try:
-            is_court = s["type"] == "판례"
-            rows = court(s["u"], known, not known) if is_court else news(s["u"])
-            hit = sum(add("case" if is_court else "news", r, s["m"]) for r in rows)
+            if s["type"] == "판례":
+                try:
+                    v = court(s["u"], pool, st)
+                finally:                   # 중간에 끊겨도 읽은 만큼은 살린다
+                    pool[:] = [r for r in pool if not (banned(c, r["h"], r["x"]) or banned_url(c, r["u"]) or PII.search(r["h"] + r["x"]))]
+                    hit = sum(add("case", r, s["m"]) for r in pool)
+                ok += 1
+                log(f"출처 {i}/{n}: 판결 {v['new']}건 새로 읽음, {v['bad']}건 읽지 못함, {hit}건 추가"
+                    + (", 지난 판결은 다음 실행에서 이어서 읽음" if st["page"] else ""))
+                continue
+            rows = news(s["u"])
+            hit = sum(add("news", r, s["m"]) for r in rows)
             ok += 1
             log(f"출처 {i}/{n}: {len(rows)}건 확인, {hit}건 추가")
         except urllib.error.HTTPError as e:
@@ -361,7 +489,7 @@ def run():
         except LookupError:
             log(f"출처 {i}/{n}: 실패 (읽을 수 있는 목록을 찾지 못함)")
         except Exception as e:
-            log(f"출처 {i}/{n}: 실패 ({type(e).__name__})")
+            log(f"출처 {i}/{n}: 실패 ({why(e)})")
     oc = os.environ.get("LAW_OC", "").strip()
     if oc:
         try:
@@ -376,15 +504,19 @@ def run():
         raise Stop("모든 출처에서 수집에 실패했습니다. 기존 화면을 그대로 둡니다.")
 
     items.sort(key=lambda r: (r["d"] or r["c"], r["c"]), reverse=True)
-    data = {"updated": now.strftime("%Y.%m.%d %H:%M"), "sources": ok, "items": items}
+    data = {"updated": now.strftime("%Y.%m.%d %H:%M"), "sources": ok, "items": items,
+            "pool": [r for r in pool if r["d"] >= year], "court": st}
     final_check(c, data)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=0)
-    log(f"완료: 기존 {kept}건 유지, 신규 {len(items) - kept}건, 전체 {len(items)}건")
+    log(f"완료: 기존 {kept}건 유지, 신규 {len(items) - kept}건, 전체 {len(items)}건 ({int(time.time() - START)}초)")
 
 
 def final_check(c, data):
     """공개 직전 마지막 점검. 하나라도 걸리면 저장하지 않는다."""
+    for r in data["pool"]:
+        if set(r) != POOL or banned(c, r["h"], r["x"], r["n"]) or PII.search(r["h"] + r["x"]):
+            raise Stop("판결 목록에 공개할 수 없는 내용이 있어 멈췄습니다.")
     for r in data["items"]:
         if not set(r) <= FIELDS:
             raise Stop("허용되지 않은 항목이 있어 공개를 멈췄습니다.")
